@@ -1,82 +1,107 @@
-import { generateSign } from "./sign";
+import { performAuthFlow, generateSignV2 } from "./auth";
 import { sendDiscordWebhook } from "./discord";
+import { BASE_HEADERS, PLATFORM, URLS, VNAME } from "./constants";
 
-const API_URL = "https://zonai.skport.com/web/v1/game/endfield/attendance";
+// ─── Types ────────────────────────────────────────────────────────
 
-interface SkportToken {
-    SK_OAUTH_CRED_KEY: string;
-    SK_TOKEN_CACHE_KEY: string;
-    id: string;
-    server: string;
-    language?: string;
+interface AccountConfig {
+    accountToken: string;
     accountName: string;
+    language?: string;
 }
 
-async function performCheckin(profile: SkportToken): Promise<string> {
-    const { SK_OAUTH_CRED_KEY, SK_TOKEN_CACHE_KEY, id, server, language = "en", accountName } = profile;
+interface ResourceInfo {
+    name: string;
+    count: number;
+}
+
+interface AttendanceData {
+    signInCount?: number;
+    awardIds?: Array<{ id: string }>;
+    resourceInfoMap?: Record<string, ResourceInfo>;
+}
+
+interface AttendanceResponse {
+    code: number;
+    message?: string;
+    data?: AttendanceData;
+}
+
+// ─── Check-in Logic ───────────────────────────────────────────────
+
+async function performCheckin(config: AccountConfig): Promise<string> {
+    const { accountToken, accountName, language = "en" } = config;
+
+    const { cred, signToken, gameRole } = await performAuthFlow(accountToken);
+
     const path = "/web/v1/game/endfield/attendance";
     const timestamp = String(Math.floor(Date.now() / 1000));
+    const sign = generateSignV2(path, timestamp, PLATFORM, VNAME, signToken);
 
     const headers: Record<string, string> = {
-        'Accept': '*/*',
-        'Accept-Encoding': 'gzip, deflate, br, zstd',
-        'Content-Type': 'application/json',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0',
-        'Referer': 'https://game.skport.com/',
-        'platform': '3',
-        'vName': '1.2.0',
-        'Origin': 'https://game.skport.com',
-        'Connection': 'keep-alive',
-        'Sec-Fetch-Dest': 'empty',
-        'Sec-Fetch-Mode': 'cors',
-        'Sec-Fetch-Site': 'same-site',
-        'cred': SK_OAUTH_CRED_KEY,
-        'sk-game-role': `3_${id}_${server}`,
-        'sk-language': language,
-        'timestamp': timestamp,
-        'dId': '',
+        ...BASE_HEADERS,
+        "cred": cred,
+        "platform": PLATFORM,
+        "vName": VNAME,
+        "timestamp": timestamp,
+        "sk-language": language,
+        "sk-game-role": gameRole,
+        "sign": sign,
+        "dId": "",
     };
 
-    headers.sign = generateSign(path, 'POST', headers, '', '', SK_TOKEN_CACHE_KEY);
-
     try {
-        const response = await fetch(API_URL, {
-            method: 'POST',
-            headers,
-        });
+        const response = await fetch(URLS.ATTENDANCE, { method: "POST", headers });
+        const data = await response.json() as AttendanceResponse;
 
-        const data = await response.json();
-        
         let resultMsg = `**Endfield:** Check-in for \`${accountName}\``;
-        if (data.code === 10000) {
-            resultMsg += `\n⚠️ Token expired! Please update \`SK_TOKEN_CACHE_KEY\`.`;
+
+        if (data.code === 0) {
+            const dayCount = data.data?.signInCount
+                ? `\n Day: ${data.data.signInCount}`
+                : "";
+            const rewards = data.data?.awardIds
+                ?.map(a => data.data!.resourceInfoMap?.[a.id])
+                .filter((r): r is ResourceInfo => r != null)
+                .map(r => `${r.name} x${r.count}`)
+                .join(", ");
+            const rewardStr = rewards ? `\n Rewards: ${rewards}` : "";
+            resultMsg += `\n✅ Success!${dayCount}${rewardStr}`;
+        } else if (
+            data.code === 1001 ||
+            data.code === 10001 ||
+            data.message?.toLowerCase().includes("already")
+        ) {
+            resultMsg += `\n✅ Already signed in today.`;
+        } else if (data.code === 10002) {
+            resultMsg += `\n⚠️ Account token expired. Please update ACCOUNT_TOKEN.`;
         } else {
-            const isError = data.message !== "OK";
-            if (isError) {
-                resultMsg += `\n❌ Failed: ${data.message}`;
-            } else {
-                resultMsg += `\n✅ Success: ${data.message}`;
-            }
+            resultMsg += `\n❌ Failed: [${data.code}] ${data.message}`;
         }
+
         return resultMsg;
     } catch (error) {
-        return `**Endfield:** Check-in for \`${accountName}\`\n❌ Network Error: ${error instanceof Error ? error.message : String(error)}`;
+        const msg = error instanceof Error ? error.message : String(error);
+        return `**Endfield:** Check-in for \`${accountName}\`\n❌ Network Error: ${msg}`;
     }
 }
 
+// ─── Entry Point ──────────────────────────────────────────────────
+
 async function main() {
-    console.log(" Starting Arknights Endfield Auto Check-in...");
-    
+    console.log("Starting Arknights Endfield Auto Check-in...\n");
+
     const tokensEnv = process.env.SKPORT_TOKENS;
     if (!tokensEnv) {
         console.error("Error: SKPORT_TOKENS environment variable is missing.");
         process.exit(1);
     }
 
-    let profiles: SkportToken[] = [];
+    let accounts: AccountConfig[];
     try {
-        profiles = JSON.parse(tokensEnv);
-        if (!Array.isArray(profiles)) throw new Error("Tokens must be a JSON array.");
+        const parsed = JSON.parse(tokensEnv);
+        if (!Array.isArray(parsed)) throw new Error("SKPORT_TOKENS must be a JSON array.");
+        accounts = parsed as AccountConfig[];
     } catch (error) {
         console.error("Error parsing SKPORT_TOKENS. Make sure the JSON format is valid.", error);
         process.exit(1);
@@ -84,21 +109,31 @@ async function main() {
 
     const results: string[] = [];
 
-    for (const profile of profiles) {
-        console.log(` Processing check-in for account: ${profile.accountName}...`);
-        const result = await performCheckin(profile);
-        console.log(result);
-        results.push(result);
-        
-        await new Promise(resolve => setTimeout(resolve, 2000));
+    for (let i = 0; i < accounts.length; i++) {
+        const account = accounts[i];
+        console.log(`\nProcessing check-in for account: ${account.accountName}...`);
+        try {
+            const result = await performCheckin(account);
+            console.log(result);
+            results.push(result);
+        } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            const errMsg = `**Endfield:** Check-in for \`${account.accountName}\`\n❌ Error: ${msg}`;
+            console.error(errMsg);
+            results.push(errMsg);
+        }
+
+        if (i < accounts.length - 1) {
+            await new Promise(resolve => setTimeout(resolve, 2000));
+        }
     }
 
     const webhookUrl = process.env.DISCORD_WEBHOOK_URL;
     if (webhookUrl) {
-        console.log("Sending webhook to Discord...");
+        console.log("\nSending webhook to Discord...");
         await sendDiscordWebhook(webhookUrl, results);
     } else {
-        console.log("Discord webhook URL not configured, skipping notification.");
+        console.log("\nDiscord webhook URL not configured, skipping notification.");
     }
 
     console.log("Done!");
