@@ -1,0 +1,23 @@
+name: Endfield Auto Check-in
+
+on:
+  schedule:
+    - cron: '0 16 * * *'
+  workflow_dispatch: 
+jobs:
+  checkin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: latest
+
+      - name: Run Check-in Script
+        run: bun run src/index.ts
+        env:
+          SKPORT_TOKENS: ${{ secrets.SKPORT_TOKENS }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}

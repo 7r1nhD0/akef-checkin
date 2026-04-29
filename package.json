@@ -1,0 +1,14 @@
+{
+  "name": "akef-checkin",
+  "version": "1.0.0",
+  "description": "Automated daily check-in for Arknights Endfield.",
+  "main": "src/index.ts",
+  "scripts": {
+    "start": "bun src/index.ts"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.0.0"
+  }
+}
